@@ -140,9 +140,12 @@ https://youtube.googleapis.com/youtube/v3/channels?part=snippet,contentDetails,s
   regionCode: 'US',
   pageInfo: { totalResults: 177677, resultsPerPage: 50 },
   items: []
+}
 
 #### Channel Info
 https://youtube.googleapis.com/youtube/v3/channels?part=snippet%2CcontentDetails%2Cstatistics&id=UC_x5XG1OV2P6uZZ5FSM9Ttw&key=[API_KEY]'
+
+items[0].contentDetails.relatedPlaylists.uploads
 
 ##### Response object
 ```json
