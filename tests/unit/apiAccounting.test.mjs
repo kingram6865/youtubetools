@@ -1,4 +1,3 @@
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApiAccounting } from '../../utilities/apiAccounting.mjs';
@@ -462,4 +461,258 @@ test('reports execution start time and elapsed duration', () => {
 
   assert.equal(summary.startedAt, '2026-12-17T08:00:00.000Z');
   assert.equal(summary.durationMs, 2500);
+});
+
+
+// 31 — Identify the Pacific Time quota window
+
+test('identifies the current Pacific Time quota window', () => {
+  const now = Date.parse('2026-12-18T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+  const summary = accounting.getSummary();
+
+  assert.equal(summary.quotaTimeZone, 'America/Los_Angeles');
+  assert.equal(summary.quotaDate, '2026-12-17');
+});
+
+// 32 — Associate quota exhaustion with a daily window
+
+test('records the quota date when exhaustion occurs', () => {
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+
+  assertValues(accounting.getSummary().quotas.search, {
+    exhausted: true,
+    exhaustedOn: '2026-12-18',
+    exhaustionCount: 1,
+    resetCount: 0
+  });
+});
+
+// 33 — Preserve exhaustion before midnight
+
+test('maintains quota exhaustion until Pacific midnight', () => {
+  let now = Date.parse('2026-12-18T12:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T07:59:59Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+});
+
+// 34 — Winter quota reset
+
+test('releases quota exhaustion at Pacific midnight during standard time', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+  assert.equal(accounting.getSummary().quotas.general.resetCount, 1);
+});
+
+// 35 — Summer quota reset
+
+test('releases quota exhaustion at Pacific midnight during daylight saving time', () => {
+  let now = Date.parse('2026-07-18T06:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-07-18T07:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('search'), false);
+});
+
+// 36 — Spring daylight saving transition
+
+test('handles the 23-hour quota window during the spring daylight saving transition', () => {
+  let now = Date.parse('2026-03-08T08:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-03-09T06:59:59Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+
+  now = Date.parse('2026-03-09T07:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+});
+
+// 37 — Autumn daylight saving transition
+
+test('handles the 25-hour quota window during the autumn daylight saving transition', () => {
+  let now = Date.parse('2026-11-01T07:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-11-02T07:59:59Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+
+  now = Date.parse('2026-11-02T08:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+});
+
+// 38 — Preserve execution statistics
+
+test('preserves execution statistics after a daily quota reset', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  const requestId = accounting.startRequest('channels.list', { channelId: CHANNEL_A });
+
+  accounting.recordAttempt(requestId);
+  accounting.completeRequest(requestId);
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  const before = accounting.getSummary();
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  const after = accounting.getSummary();
+
+  assert.deepEqual(after.totals, before.totals);
+  assert.deepEqual(after.endpoints, before.endpoints);
+  assert.deepEqual(after.channels, before.channels);
+  assert.deepEqual(after.errors, before.errors);
+  assert.equal(after.startedAt, before.startedAt);
+  assert.equal(after.quotas.general.estimatedConsumed, before.quotas.general.estimatedConsumed);
+  assert.equal(after.quotas.general.exhausted, false);
+});
+
+// 39 — Prevent repeated reset counting
+
+test('counts a quota recovery only once', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  accounting.isQuotaExhausted('general');
+  accounting.isQuotaExhausted('general');
+  accounting.getSummary();
+  accounting.getSummary();
+
+  assert.equal(accounting.getSummary().quotas.general.resetCount, 1);
+});
+
+// 40 — Prevent repeated exhaustion counting
+
+test('counts repeated exhaustion reports within the same window only once', () => {
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+
+  assert.equal(accounting.getSummary().quotas.search.exhaustionCount, 1);
+});
+
+// 41 — Exhaustion in consecutive daily windows
+
+test('supports repeated quota exhaustion and recovery across daily windows', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+
+  now = Date.parse('2026-12-20T08:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+
+  assertValues(accounting.getSummary().quotas.general, {
+    exhaustionCount: 2,
+    resetCount: 2,
+    exhaustedOn: null
+  });
+});
+
+// 42 — Independent quota bucket recovery
+
+test('recovers exhausted quota buckets independently', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  assert.equal(accounting.isQuotaExhausted('search'), false);
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+  assert.equal(accounting.getSummary().quotas.search.resetCount, 1);
+  assert.equal(accounting.getSummary().quotas.general.resetCount, 0);
+});
+
+// 43 — Recovery after multiple days
+
+test('recovers an exhausted quota after multiple daily windows have elapsed', () => {
+  let now = Date.parse('2026-12-18T12:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-23T12:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), false);
+  assert.equal(accounting.getSummary().quotas.general.resetCount, 1);
+});
+
+// 44 — Protect against backward clock changes
+
+test('does not release quota exhaustion when the clock moves backward', () => {
+  let now = Date.parse('2026-12-18T12:00:00Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('general', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-17T12:00:00Z');
+
+  assert.equal(accounting.isQuotaExhausted('general'), true);
+  assert.equal(accounting.getSummary().quotas.general.resetCount, 0);
+});
+
+// 45 — Preserve Google quota diagnostics
+
+test('preserves Google quota error metadata after quota recovery', () => {
+  let now = Date.parse('2026-12-19T07:59:59Z');
+  const accounting = createApiAccounting({ clock: () => now });
+
+  accounting.markQuotaExhausted('search', DAILY_QUOTA_ERROR);
+
+  now = Date.parse('2026-12-19T08:00:00Z');
+
+  assertValues(accounting.getSummary().quotas.search, {
+    exhausted: false,
+    exhaustedOn: null,
+    quotaMetric: DAILY_QUOTA_ERROR.quotaMetric,
+    quotaLimit: DAILY_QUOTA_ERROR.quotaLimit,
+    quotaLimitValue: DAILY_QUOTA_ERROR.quotaLimitValue,
+    exhaustionCount: 1,
+    resetCount: 1
+  });
 });

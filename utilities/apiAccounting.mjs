@@ -1,4 +1,3 @@
-
 const DEFAULT_ENDPOINT_COSTS = Object.freeze({
   'search.list': Object.freeze({ bucket: 'search', cost: 1 }),
   'channels.list': Object.freeze({ bucket: 'general', cost: 1 }),
@@ -6,6 +5,22 @@ const DEFAULT_ENDPOINT_COSTS = Object.freeze({
   'playlists.list': Object.freeze({ bucket: 'general', cost: 1 }),
   'videos.list': Object.freeze({ bucket: 'general', cost: 1 })
 });
+
+const QUOTA_TIME_ZONE = 'America/Los_Angeles';
+
+const quotaDateFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: QUOTA_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+
+function getQuotaDate(timestamp) {
+  const parts = quotaDateFormatter.formatToParts(new Date(timestamp));
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
 
 function createCounters() {
   return { requests: 0, attempts: 0, successes: 0, failures: 0, retries: 0, skipped: 0, pending: 0 };
@@ -15,6 +30,9 @@ function createQuotaCounters() {
   return {
     estimatedConsumed: 0,
     exhausted: false,
+    exhaustedOn: null,
+    exhaustionCount: 0,
+    resetCount: 0,
     quotaMetric: null,
     quotaLimit: null,
     quotaLimitValue: null,
@@ -100,12 +118,26 @@ export function createApiAccounting({ endpointCosts = {}, clock = Date.now } = {
     return request;
   }
 
+  function refreshQuota(quota, timestamp = clock()) {
+    if (!quota.exhausted) return quota;
+
+    const currentDate = getQuotaDate(timestamp);
+
+    if (currentDate > quota.exhaustedOn) {
+      quota.exhausted = false;
+      quota.exhaustedOn = null;
+      quota.resetCount++;
+    }
+
+    return quota;
+  }
+
   function getQuota(bucket) {
     const quota = quotas.get(bucket);
 
     if (!quota) throw new Error(`Unknown quota bucket: ${bucket}`);
 
-    return quota;
+    return refreshQuota(quota);
   }
 
   function updateCounters(request, field, amount = 1) {
@@ -189,7 +221,12 @@ export function createApiAccounting({ endpointCosts = {}, clock = Date.now } = {
   function markQuotaExhausted(bucket, error = {}) {
     const quota = getQuota(bucket);
 
-    Object.assign(quota, getQuotaMetadata(error), { exhausted: true });
+    if (!quota.exhausted) quota.exhaustionCount++;
+
+    Object.assign(quota, getQuotaMetadata(error), {
+      exhausted: true,
+      exhaustedOn: getQuotaDate(clock())
+    });
   }
 
   function isQuotaExhausted(bucket) {
@@ -197,9 +234,15 @@ export function createApiAccounting({ endpointCosts = {}, clock = Date.now } = {
   }
 
   function getSummary() {
+    const now = clock();
+
+    for (const quota of quotas.values()) refreshQuota(quota, now);
+
     return structuredClone({
       startedAt: new Date(startedAt).toISOString(),
-      durationMs: Math.max(0, clock() - startedAt),
+      durationMs: Math.max(0, now - startedAt),
+      quotaTimeZone: QUOTA_TIME_ZONE,
+      quotaDate: getQuotaDate(now),
       totals,
       endpoints: Object.fromEntries(endpoints),
       channels: Object.fromEntries(channels),

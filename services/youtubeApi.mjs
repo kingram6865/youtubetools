@@ -1,4 +1,3 @@
-
 import axios from 'axios';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { classifyApiError } from '../utilities/apiErrors.mjs';
@@ -76,6 +75,7 @@ function extractIpContext(context) {
 
 export function createYouTubeApi({
   apiKey,
+  apiKeyEnv = null,
   client = axios,
   accounting = createApiAccounting(),
   timeout = DEFAULT_TIMEOUT,
@@ -85,6 +85,10 @@ export function createYouTubeApi({
   ipContext = {}
 } = {}) {
   validateConfiguration(apiKey, client, timeout, maxAttempts, retryDelay, sleepFunction);
+
+  if (apiKeyEnv !== null && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
+    throw new TypeError('Invalid API key environment variable name');
+  }
 
   let currentIpContext = extractIpContext(ipContext);
   let globalFailure = null;
@@ -101,6 +105,10 @@ export function createYouTubeApi({
 
   function getSummary() {
     return accounting.getSummary();
+  }
+
+  function classifyError(rawError, context) {
+    return { ...classifyApiError(rawError, context), apiKeyEnv };
   }
 
   function getBlockingError(endpointConfig) {
@@ -124,6 +132,7 @@ export function createYouTubeApi({
       quotaLimitValue: quota.quotaLimitValue,
       quotaUnit: quota.quotaUnit,
       quotaWindowStart: quota.quotaWindowStart,
+      apiKeyEnv,
       consumer: quota.consumer
     };
   }
@@ -153,6 +162,8 @@ export function createYouTubeApi({
     const config = {
       params: { ...params, key: apiKey },
       timeout,
+      family: 4,
+      proxy: false,
       maxRedirects: 0,
       validateStatus: status => status >= 200 && status < 300
     };
@@ -177,7 +188,7 @@ export function createYouTubeApi({
       try {
         response = await client.get(url, config);
       } catch (rawError) {
-        const error = classifyApiError(rawError, requestContext);
+        const error = classifyError(rawError, requestContext);
 
         registerRestriction(endpointConfig, error);
 
@@ -196,7 +207,7 @@ export function createYouTubeApi({
         try {
           await sleepFunction(delay);
         } catch (sleepError) {
-          const error = classifyApiError(sleepError, requestContext);
+          const error = classifyError(sleepError, requestContext);
 
           accounting.failRequest(requestId, error);
           return failureResult(error);
@@ -211,5 +222,69 @@ export function createYouTubeApi({
     }
   }
 
-  return Object.freeze({ request, getSummary, getGlobalFailure, setIpContext });
+
+  async function checkAuthorization(channelId) {
+    if (typeof channelId !== 'string' || !channelId.trim()) {
+      throw new TypeError('A known channel identifier is required');
+    }
+
+    const restriction = globalFailure;
+
+    if (!restriction) return successResult(null);
+
+    if (!['IP_RESTRICTION', 'SUSPECTED_IP_RESTRICTION'].includes(restriction.category)) {
+      return failureResult(restriction, true);
+    }
+
+    const endpoint = 'channels.list';
+    const context = { ...currentIpContext, endpoint, channelId, apiKey };
+    const requestId = accounting.startRequest(endpoint, { channelId });
+
+    if (accounting.isQuotaExhausted('general')) {
+      accounting.skipRequest(requestId);
+
+      return failureResult({
+        category: 'DAILY_QUOTA_EXCEEDED',
+        message: 'General API quota exhausted',
+        retryable: false,
+        scope: 'quota',
+        apiKeyEnv
+      }, true);
+    }
+
+    accounting.recordAttempt(requestId);
+
+    const config = {
+      params: { part: 'id', id: channelId, key: apiKey },
+      timeout,
+      family: 4,
+      proxy: false,
+      maxRedirects: 0,
+      validateStatus: status => status >= 200 && status < 300
+    };
+
+    try {
+      const response = await client.get(`${BASE_URL}/channels`, config);
+
+      accounting.completeRequest(requestId);
+
+      globalFailure = null;
+
+      return successResult(response.data);
+    } catch (rawError) {
+      const error = classifyError(rawError, context);
+
+      accounting.failRequest(requestId, error);
+
+      if (error.category === 'DAILY_QUOTA_EXCEEDED') {
+        registerRestriction(ENDPOINTS[endpoint], error);
+      } else if (['INVALID_API_KEY', 'AUTHENTICATION_FAILED'].includes(error.category)) {
+        globalFailure = structuredClone(error);
+      }
+
+      return failureResult(error);
+    }
+  }
+
+  return Object.freeze({ request, getSummary, getGlobalFailure, setIpContext, checkAuthorization, apiKeyEnv });
 }
