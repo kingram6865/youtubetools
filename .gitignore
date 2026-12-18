@@ -5,3 +5,4 @@ test.js
 data/
 temp.txt
 examples/
+.nvmrc
